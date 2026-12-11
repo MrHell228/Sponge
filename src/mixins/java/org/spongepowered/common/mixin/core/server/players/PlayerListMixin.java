@@ -42,6 +42,7 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
 import net.minecraft.network.chat.ChatType;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.network.chat.OutgoingChatMessage;
 import net.minecraft.network.chat.PlayerChatMessage;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ClientboundDisconnectPacket;
@@ -115,8 +116,9 @@ import org.spongepowered.common.event.ShouldFire;
 import org.spongepowered.common.event.tracking.PhaseContext;
 import org.spongepowered.common.event.tracking.PhaseTracker;
 import org.spongepowered.common.event.tracking.context.transaction.EffectTransactor;
+import org.spongepowered.common.event.tracking.context.transaction.ResultingTransactionBySideEffect;
 import org.spongepowered.common.event.tracking.context.transaction.TransactionalCaptureSupplier;
-import org.spongepowered.common.event.tracking.context.transaction.effect.BroadcastInventoryChangesEffect;
+import org.spongepowered.common.event.tracking.context.transaction.effect.ProcessingSideEffect;
 import org.spongepowered.common.event.tracking.context.transaction.inventory.PlayerInventoryTransaction;
 import org.spongepowered.common.profile.SpongeGameProfile;
 import org.spongepowered.common.server.PerWorldBorderListener;
@@ -402,7 +404,7 @@ public abstract class PlayerListMixin implements PlayerListBridge {
     private void impl$onlySendSelfAddPlayerOnVanished(final PlayerList playerList, final Packet<?> addPlayer,
                                                       final Connection playerConnection, final net.minecraft.server.level.ServerPlayer serverPlayer
     ) {
-        if (((VanishableBridge) serverPlayer).bridge$vanishState().invisible()) {
+        if (((VanishableBridge) serverPlayer).bridge$vanishState().hidesTabListEntry()) {
             serverPlayer.connection.send(addPlayer);
             return;
         }
@@ -419,7 +421,7 @@ public abstract class PlayerListMixin implements PlayerListBridge {
     )
     private ClientboundPlayerInfoUpdatePacket impl$onlySendAddPlayerForUnvanishedPlayers(final Collection<net.minecraft.server.level.ServerPlayer> $$0) {
         // Effectively, don't notify new players of vanished players
-        final List<net.minecraft.server.level.ServerPlayer> vanishFiltered = $$0.stream().filter(p -> !((VanishableBridge) p).bridge$vanishState().invisible()).toList();
+        final List<net.minecraft.server.level.ServerPlayer> vanishFiltered = $$0.stream().filter(p -> !((VanishableBridge) p).bridge$vanishState().hidesTabListEntry()).toList();
         return ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(vanishFiltered);
     }
 
@@ -446,7 +448,9 @@ public abstract class PlayerListMixin implements PlayerListBridge {
         phaseTracker.pushCause(event);
         final TransactionalCaptureSupplier transactor = context.getTransactor();
         transactor.logPlayerInventoryChange(mcPlayer, PlayerInventoryTransaction.EventCreator.STANDARD);
-        try (final EffectTransactor ignored = BroadcastInventoryChangesEffect.transact(transactor)) {
+        try (final EffectTransactor ignored = transactor.pushEffect(
+            new ResultingTransactionBySideEffect(ProcessingSideEffect.BROADCAST_INVENTORY_CHANGES)
+        )) {
             mcPlayer.inventoryMenu.broadcastChanges(); // in case plugins modified it
         }
     }
@@ -620,6 +624,18 @@ public abstract class PlayerListMixin implements PlayerListBridge {
 
             original.call(message, mcFilter, player, boundChatType);
         }
+    }
+
+    @ModifyExpressionValue(method = "broadcastChatMessage(Lnet/minecraft/network/chat/PlayerChatMessage;Ljava/util/function/Predicate;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/network/chat/ChatType$Bound;)V",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/network/chat/OutgoingChatMessage;create(Lnet/minecraft/network/chat/PlayerChatMessage;)Lnet/minecraft/network/chat/OutgoingChatMessage;"))
+    private OutgoingChatMessage impl$useDisguisedChatPacketForInvisibleSenders(
+        final OutgoingChatMessage original, final @Local(argsOnly = true) PlayerChatMessage message,
+        final @Local(argsOnly = true) net.minecraft.server.level.@Nullable ServerPlayer player
+    ) {
+        if (player != null && ((VanishableBridge) player).bridge$vanishState().hidesTabListEntry()) {
+            return new OutgoingChatMessage.Disguised(message.decoratedContent());
+        }
+        return original;
     }
 
     @ModifyExpressionValue(method = "broadcastChatMessage(Lnet/minecraft/network/chat/PlayerChatMessage;Ljava/util/function/Predicate;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/network/chat/ChatType$Bound;)V",

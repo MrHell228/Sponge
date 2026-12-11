@@ -24,6 +24,7 @@
  */
 package org.spongepowered.gradle.impl;
 
+import org.gradle.api.Action;
 import org.gradle.api.Project;
 import org.gradle.api.artifacts.Configuration;
 import org.gradle.api.artifacts.ModuleDependency;
@@ -34,6 +35,8 @@ import org.gradle.api.artifacts.component.ModuleComponentIdentifier;
 import org.gradle.api.artifacts.dsl.DependencyHandler;
 import org.gradle.api.logging.Logger;
 import org.gradle.api.tasks.SourceSet;
+import org.spongepowered.gradle.impl.test.GameTestSettings;
+import org.spongepowered.gradle.impl.test.GameTests;
 
 import javax.annotation.Nullable;
 import javax.inject.Inject;
@@ -226,6 +229,37 @@ public abstract class SpongeImplementationExtension {
         return Stream.of(minecraftVersion, addedVersionInfo, implVersionAsReleaseCandidateOrRecommended)
             .filter(Objects::nonNull)
             .collect(Collectors.joining("-"));
+    }
+
+    /**
+     * Registers this platform's {@code gametest} source set, for its own gametests and gametest mixins. Called before
+     * the game test server run configuration, which runs from it.
+     */
+    public SourceSet gameTestSourceSet() {
+        return GameTests.sourceSet(this.project, this);
+    }
+
+    /**
+     * Registers the empty {@code gametestLaunch} source set that IntelliJ runs the gametests from, after
+     * {@link #gameTestSourceSet()}. IntelliJ imports gametest as test sources, and an Application run leaves its own
+     * module's test output off the classpath, so running from this production module pulls the gametests in as a
+     * production-on-test dependency instead.
+     */
+    public SourceSet gameTestLaunchSourceSet() {
+        return GameTests.launchSourceSet(this.project, this);
+    }
+
+    /**
+     * Runs the common and this platform's gametests through JUnit from a {@code gameTest} task, and the common ones
+     * alone from the root project's {@code gameTest<platformName>}, for IntelliJ's run icons.
+     */
+    public void gameTests(final Action<? super GameTestSettings> configure) {
+        GameTests.register(this.project, configure);
+    }
+
+    /** The JVM argument telling the gametest engine where Sponge's own gametests are, for every game test run */
+    public String gameTestRootsArgument() {
+        return GameTests.rootsArgument(this.project);
     }
 
     /**

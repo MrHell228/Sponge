@@ -24,6 +24,7 @@
  */
 package org.spongepowered.common.mixin.core.server.level;
 
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -79,10 +80,12 @@ import net.minecraft.world.level.entity.PersistentEntitySectionManager;
 import net.minecraft.world.level.gameevent.GameEvent;
 import net.minecraft.world.level.gamerules.GameRuleMap;
 import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.saveddata.WeatherData;
 import net.minecraft.world.level.storage.LevelData;
 import net.minecraft.world.level.storage.LevelStorageSource;
+import net.minecraft.world.level.storage.PrimaryLevelData;
 import net.minecraft.world.level.storage.SavedDataStorage;
 import net.minecraft.world.level.storage.ServerLevelData;
 import net.minecraft.world.level.storage.WorldData;
@@ -126,6 +129,7 @@ import org.spongepowered.asm.mixin.injection.callback.LocalCapture;
 import org.spongepowered.common.SpongeCommon;
 import org.spongepowered.common.accessor.world.entity.MobAccessor;
 import org.spongepowered.common.accessor.world.entity.item.FallingBlockEntityAccessor;
+import org.spongepowered.common.accessor.world.level.GameRulesAccessor;
 import org.spongepowered.common.block.SpongeBlockSnapshot;
 import org.spongepowered.common.bridge.data.VanishableBridge;
 import org.spongepowered.common.bridge.server.level.ServerLevelBridge;
@@ -149,6 +153,7 @@ import org.spongepowered.common.item.util.ItemStackUtil;
 import org.spongepowered.common.mixin.core.world.level.LevelMixin;
 import org.spongepowered.common.util.Constants;
 import org.spongepowered.common.util.SpongeTicks;
+import org.spongepowered.common.world.server.SpongeMapUUIDData;
 import org.spongepowered.common.world.server.SpongeRegistryData;
 import org.spongepowered.common.world.server.SpongeServerLevelData;
 import org.spongepowered.common.world.weather.SpongeWeather;
@@ -190,8 +195,8 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
     private Weather impl$prevWeather;
     private boolean impl$isManualSave = false;
     private long impl$preTickTime = 0L;
-    private boolean impl$closed = false;
     @Unique private @Nullable GameRules impl$gameRules;
+    @Unique private @Nullable WeatherData impl$weatherData;
 
     /**
      * Initializes per-world {@link WeatherData} via vanilla's {@link SavedDataStorage}.
@@ -208,7 +213,7 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
         at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;getWeatherData()Lnet/minecraft/world/level/saveddata/WeatherData;")
     )
     private WeatherData impl$initPerWorldWeatherData(final MinecraftServer instance, final Operation<WeatherData> original) {
-        return this.shadow$getDataStorage().computeIfAbsent(WeatherData.TYPE);
+        return this.impl$perWorldWeatherData();
     }
 
     /**
@@ -221,7 +226,26 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
         at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;getWeatherData()Lnet/minecraft/world/level/saveddata/WeatherData;")
     )
     private WeatherData impl$usePerWorldWeatherData(final MinecraftServer instance, final Operation<WeatherData> original) {
-        return this.shadow$getDataStorage().computeIfAbsent(WeatherData.TYPE);
+        return this.impl$perWorldWeatherData();
+    }
+
+    /**
+     * Gets this world's weather from its saved data, and keeps it since vanilla reads it every tick. The world first
+     * takes over the weather its properties were given before it was constructed, so that the level uses and saves it.
+     */
+    private WeatherData impl$perWorldWeatherData() {
+        if (this.impl$weatherData == null) {
+            final SpongeServerLevelData spongeData = ((ServerLevelDataBridge) this.serverLevelData).bridge$spongeData();
+            final @Nullable WeatherData unloaded = spongeData.unloadedWeatherData();
+            if (unloaded != null) {
+                spongeData.setUnloadedWeatherData(null);
+                this.shadow$getDataStorage().set(WeatherData.TYPE, unloaded);
+                this.impl$weatherData = unloaded;
+            } else {
+                this.impl$weatherData = this.shadow$getDataStorage().computeIfAbsent(WeatherData.TYPE);
+            }
+        }
+        return this.impl$weatherData;
     }
 
     /**
@@ -238,6 +262,16 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
     )
     private GameRules impl$perWorldGameRules(final MinecraftServer instance, final Operation<GameRules> original) {
         if (this.impl$gameRules == null) {
+            final SpongeServerLevelData spongeData = ((ServerLevelDataBridge) this.serverLevelData).bridge$spongeData();
+            final @Nullable GameRules unloaded = spongeData.unloadedGameRules();
+            if (unloaded != null) {
+                // We take over the game rules the world's properties were given before it was constructed
+                spongeData.setUnloadedGameRules(null);
+                this.shadow$getDataStorage().set(GameRuleMap.TYPE, ((GameRulesAccessor) unloaded).accessor$rules());
+                this.impl$gameRules = unloaded;
+                return unloaded;
+            }
+
             final GameRuleMap perWorldMap = this.shadow$getDataStorage().computeIfAbsent(GameRuleMap.TYPE);
             final boolean isNewWorld = perWorldMap.size() == 0;
             this.impl$gameRules = new GameRules(
@@ -270,13 +304,34 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
 
         final ResourceKey worldKey = ((ServerWorld) this).key();
 
-        // Load per-dimension identity from SpongeRegistryData (SavedDataStorage)
-        final SpongeRegistryData registryData = this.shadow$getDataStorage().computeIfAbsent(SpongeRegistryData.TYPE);
+        // Load per-dimension identity and players from SpongeRegistryData (SavedDataStorage). A world without registry
+        // data keeps the id its properties were read with, since that is a legacy world's own id
+        final SavedDataStorage dataStorage = this.shadow$getDataStorage();
+        final @Nullable SpongeRegistryData saved = dataStorage.get(SpongeRegistryData.TYPE);
+        final SpongeRegistryData registryData;
+        if (saved == null) {
+            registryData = new SpongeRegistryData(spongeData.uniqueId());
+            dataStorage.set(SpongeRegistryData.TYPE, registryData);
+        } else {
+            registryData = saved;
+            spongeData.setUniqueId(saved.uniqueId());
+            if (!saved.playerUniqueIds().isEmpty()) {
+                spongeData.setPlayerUniqueIds(saved.playerUniqueIds());
+            } else if (spongeData.playerUniqueIds().isEmpty()) {
+                // It may have been saved by api-19, which kept every world's players in the server's map_uuids.dat
+                final @Nullable SpongeMapUUIDData mapUUIDData = server.getDataStorage().get(SpongeMapUUIDData.TYPE);
+                if (mapUUIDData != null) {
+                    spongeData.setPlayerUniqueIds(mapUUIDData.seedPlayerUniqueIds(Level.OVERWORLD.equals(dimension)));
+                }
+            }
+        }
         if (registryData.key() == null) {
             registryData.setKey(worldKey);
         }
-        // Populate SpongeServerLevelData from registry data
-        spongeData.setUniqueId(registryData.uniqueId());
+        // Other worlds' properties were already given their custom data as they were read
+        if (Level.OVERWORLD.equals(dimension) && levelData instanceof final PrimaryLevelData properties) {
+            registryData.customData().ifPresent(customData -> SpongeRegistryData.applyCustomData(properties, customData));
+        }
         if (spongeData.key() == null) {
             spongeData.setKey(worldKey);
         } else if (!spongeData.key().equals(worldKey)) {
@@ -289,6 +344,9 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
         }
 
         this.impl$levelSave = storage;
+        // Reading the game rules and weather makes the world take over those its properties were given before it was
+        // constructed, so it saves them even if nothing else reads them before it unloads
+        ((ServerLevel) (Object) this).getGameRules();
         this.impl$prevWeather = SpongeWeather.of(this.shadow$getWeatherData());
         ((LevelTicksBridge<?>) this.blockTicks).bridge$level((ServerLevel) (Object) this);
         ((LevelTicksBridge<?>) this.fluidTicks).bridge$level((ServerLevel) (Object) this);
@@ -314,7 +372,7 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
 
     @Override
     public boolean bridge$isLoaded() {
-        if (((LevelBridge) this).bridge$isFake() || this.impl$closed) {
+        if (((LevelBridge) this).bridge$isFake()) {
             return false;
         }
 
@@ -443,10 +501,7 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
     }
 
     @Redirect(method = {
-        "saveLevelData",
-        "findNearestMapStructure",
         "isFlat",
-        "getSeed",
         "enabledFeatures"
     }, at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;getWorldData()Lnet/minecraft/world/level/storage/WorldData;"))
     private WorldData impl$usePerWorldLevelData(final MinecraftServer server) {
@@ -455,6 +510,22 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
             return worldData;
         }
         return server.getWorldData();
+    }
+
+    /*
+     Since 26.1 the seed and generation options are the server's WorldGenSettings, no longer part of the WorldData
+     redirected above. Each world keeps its own in its Sponge data; the default world has none and uses the server's.
+     Every read is in this class, and everything else asks the world for its seed through getSeed. Matching any method
+     reaches each one, wherever a platform moves it: the constructor, which hands them to the world's StructureCheck
+     and StructureManager that /locate searches with and chunk generation asks whether to place structures,
+     findNearestMapStructure, and getSeed, whose read NeoForge moves into a lambda after its own seed override.
+     Each platform has exactly these three, so losing one in an update fails startup rather than the seed.
+    */
+    @ModifyExpressionValue(method = "*", require = 3,
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/levelgen/WorldGenSettings;options()Lnet/minecraft/world/level/levelgen/WorldOptions;"))
+    private WorldOptions impl$usePerWorldGenOptions(final WorldOptions serverOptions) {
+        final @Nullable WorldOptions worldOptions = ((ServerLevelDataBridge) this.serverLevelData).bridge$spongeData().worldGenOptions();
+        return worldOptions == null ? serverOptions : worldOptions;
     }
 
     @Inject(method = "save", at = @At("HEAD"), cancellable = true)
@@ -474,10 +545,10 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
         final SerializationBehavior behavior = ((ServerLevelDataBridge) levelData).bridge$serializationBehavior().orElse(SerializationBehavior.AUTOMATIC);
 
         if (behavior != SerializationBehavior.NONE) {
+            if (levelData instanceof final PrimaryLevelData properties) {
+                this.shadow$getDataStorage().computeIfAbsent(SpongeRegistryData.TYPE).store(properties, !Level.OVERWORLD.equals(this.shadow$dimension()));
+            }
             original.call(self, flush);
-            // In 26.1, per-world WorldBorder, BossEvents, Weather, and GameRules are all
-            // SavedData instances in per-dimension SavedDataStorage. They are automatically
-            // saved by vanilla's saveLevelData() → SavedDataStorage.saveAndJoin().
         }
     }
 
@@ -678,11 +749,6 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
             .toString();
     }
 
-    @Inject(method = "close", at = @At("HEAD"))
-    private void impl$onClose(final CallbackInfo ci) {
-        this.impl$closed = true;
-    }
-
     @Override
     @SuppressWarnings("unchecked")
     public <E extends org.spongepowered.api.entity.Entity> E bridge$createEntity(final EntityType<E> type, final Vector3d position, final boolean naturally) throws IllegalArgumentException, IllegalStateException {
@@ -738,7 +804,7 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
 
         if (naturally && entity instanceof Mob) {
             // Adding the default equipment
-            final DifficultyInstance difficulty = this.shadow$getCurrentDifficultyAt(new BlockPos((int) x, (int) y, (int) z));
+            final DifficultyInstance difficulty = this.shadow$getCurrentDifficultyAt(BlockPos.containing(x, y, z));
             ((MobAccessor) entity).invoker$populateDefaultEquipmentSlots(this.random, difficulty);
         }
 

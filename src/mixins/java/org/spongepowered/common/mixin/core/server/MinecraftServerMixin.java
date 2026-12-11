@@ -28,6 +28,7 @@ import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.sugar.Local;
+import com.mojang.authlib.GameProfile;
 import com.mojang.datafixers.DataFixer;
 import net.kyori.adventure.resource.ResourcePackRequest;
 import net.minecraft.commands.CommandSourceStack;
@@ -37,7 +38,9 @@ import net.minecraft.network.chat.ChatDecorator;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.RegistryLayer;
 import net.minecraft.server.ServerFunctionManager;
+import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.Services;
 import net.minecraft.server.WorldStem;
 import net.minecraft.server.level.ServerLevel;
@@ -52,7 +55,10 @@ import net.minecraft.world.level.dimension.LevelStem;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.storage.LevelStorageSource;
 import net.minecraft.world.level.storage.PrimaryLevelData;
+import net.minecraft.world.level.storage.SavedDataStorage;
 import net.minecraft.world.level.storage.ServerLevelData;
+import net.minecraft.world.level.storage.WorldData;
+import net.minecraft.world.scores.ScoreboardSaveData;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
@@ -64,6 +70,7 @@ import org.spongepowered.api.event.SpongeEventFactory;
 import org.spongepowered.api.event.world.LoadWorldEvent;
 import org.spongepowered.api.event.world.UnloadWorldEvent;
 import org.spongepowered.api.registry.RegistryHolder;
+import org.spongepowered.api.registry.RegistryRoots;
 import org.spongepowered.api.service.permission.Subject;
 import org.spongepowered.api.service.permission.SubjectProxy;
 import org.spongepowered.api.world.DefaultWorldKeys;
@@ -90,6 +97,7 @@ import org.spongepowered.common.bridge.commands.CommandSourceBridge;
 import org.spongepowered.common.bridge.commands.CommandSourceProviderBridge;
 import org.spongepowered.common.bridge.network.chat.SpongeChatDecorator;
 import org.spongepowered.common.bridge.server.MinecraftServerBridge;
+import org.spongepowered.common.bridge.server.ReloadableServerResourcesBridge;
 import org.spongepowered.common.bridge.server.packs.resources.ResourceManagerBridge;
 import org.spongepowered.common.bridge.server.players.GameProfileCacheBridge;
 import org.spongepowered.common.bridge.server.players.PlayerListBridge;
@@ -113,8 +121,10 @@ import org.spongepowered.common.world.server.SpongeLevelMigration;
 import org.spongepowered.common.world.server.SpongeWorldManager;
 
 import java.net.Proxy;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
@@ -129,6 +139,10 @@ public abstract class MinecraftServerMixin implements SpongeServer, MinecraftSer
     @Shadow @Final private Thread serverThread;
     @Shadow @Final private ServerFunctionManager functionManager;
     @Shadow private volatile boolean isSaving;
+    @Shadow @Final protected LevelStorageSource.LevelStorageAccess storageSource;
+    @Shadow @Final private SavedDataStorage savedDataStorage;
+    @Shadow @Final protected WorldData worldData;
+    @Shadow @Final private ServerScoreboard scoreboard;
 
     @Shadow public abstract CommandSourceStack shadow$createCommandSourceStack();
     @Shadow public abstract Iterable<ServerLevel> shadow$getAllLevels();
@@ -141,6 +155,7 @@ public abstract class MinecraftServerMixin implements SpongeServer, MinecraftSer
     @Shadow public abstract Services shadow$services();
     @Shadow @Nullable public abstract ServerLevel shadow$getLevel(ResourceKey<Level> $$0);
     @Shadow public abstract boolean shadow$isShutdown();
+    @Shadow public abstract @Nullable GameProfile shadow$getSingleplayerProfile();
     // @formatter:on
 
     private final ChatDecorator impl$spongeDecorator = new SpongeChatDecorator();
@@ -423,12 +438,17 @@ public abstract class MinecraftServerMixin implements SpongeServer, MinecraftSer
             result = true;
         }
 
-        // Sponge start - We do per-world WorldInfo/WorldBorders/BossBars
-//        ServerLevel var2 = this.overworld();
-//        ServerLevelData var3 = this.worldData.overworldData();
-//        var3.setWorldBorder(var2.getWorldBorder().createSettings());
-//        this.worldData.setCustomBossEvents(this.customBossEvents().save(this.registryAccess()));
-//        this.storageSource.saveDataTag(this.registryHolder, this.worldData, this.shadow$getPlayerList().getSingleplayerData());
+        // Sponge start - only save server-level data if a level was saved, as a dedicated server calls this every tick
+        if (result) {
+            this.scoreboard.storeToSaveDataIfDirty(this.savedDataStorage.computeIfAbsent(ScoreboardSaveData.TYPE));
+            final @Nullable GameProfile singleplayerProfile = this.shadow$getSingleplayerProfile();
+            this.storageSource.saveDataTag(this.worldData, singleplayerProfile == null ? null : singleplayerProfile.id());
+            if (flush) {
+                this.savedDataStorage.saveAndJoin();
+            } else {
+                this.savedDataStorage.scheduleSave();
+            }
+        }
         // Sponge end
 
         // Sponge start
@@ -436,9 +456,12 @@ public abstract class MinecraftServerMixin implements SpongeServer, MinecraftSer
         if (isForced || this.tickCount % 6000 == 0) {
             // We want to save the username cache json, as we normally bypass it.
             final var profileCache = this.shadow$services().nameToIdCache();
-            ((GameProfileCacheBridge) profileCache).bridge$setCanSave(true);
-            profileCache.save();
-            ((GameProfileCacheBridge) profileCache).bridge$setCanSave(false);
+            // Not every server uses the vanilla cache, e.g. the game test server's mock resolver
+            if (profileCache instanceof final GameProfileCacheBridge bridge) {
+                bridge.bridge$setCanSave(true);
+                profileCache.save();
+                bridge.bridge$setCanSave(false);
+            }
         }
         // Sponge end
 
@@ -527,8 +550,27 @@ public abstract class MinecraftServerMixin implements SpongeServer, MinecraftSer
 
     @Inject(method = "<init>", at = @At("TAIL"))
     public void impl$onInit(final CallbackInfo ci, final @Local(argsOnly = true) WorldStem levelStem) {
-        this.bridge$reloadedServerRegistries(((SpongeRegistryHolder) levelStem.resourceManager()).registryHolder());
-        this.impl$serviceProvider = ((ResourceManagerBridge) levelStem.resourceManager()).bridge$services();
+        // Creating a world in the client starts the server with a fresh resource manager that never loaded any data
+        // packs, so we take our state from the resource manager that loaded the server's data pack resources.
+        final ResourceManager resourceManager = Objects.requireNonNullElse(
+            ((ReloadableServerResourcesBridge) levelStem.dataPackResources()).bridge$resourceManager(),
+            levelStem.resourceManager()
+        );
+        final RegistryHolderLogic holder = ((SpongeRegistryHolder) resourceManager).registryHolder();
+        // Creating a world also bakes the chosen world type's dimensions after that load, so we bind the dimension
+        // registries in our root to the server's own. The other registries stay, since the flat generator presets
+        // hold holders into them.
+        final Map<ResourceKey<? extends Registry<?>>, Registry<?>> root = new LinkedHashMap<>();
+        holder.streamRegistries(RegistryRoots.MINECRAFT)
+            .map(registry -> (Registry<?>) registry)
+            .forEach(registry -> root.put(registry.key(), registry));
+        levelStem.registries()
+            .getLayer(RegistryLayer.DIMENSIONS)
+            .registries()
+            .forEach(entry -> root.put(entry.key(), entry.value()));
+        holder.setRootMinecraftRegistry(new RegistryAccess.ImmutableRegistryAccess(root));
+        this.bridge$reloadedServerRegistries(holder);
+        this.impl$serviceProvider = ((ResourceManagerBridge) resourceManager).bridge$services();
     }
 
     @Override

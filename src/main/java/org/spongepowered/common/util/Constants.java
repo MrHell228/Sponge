@@ -217,10 +217,27 @@ public final class Constants {
 
         public static final class EntityArchetype {
 
-            public static final int BASE_VERSION = 1;
             public static final String ENTITY_ID = "Id";
-            public static final DataQuery ENTITY_TYPE = of("EntityType");
-            public static final DataQuery ENTITY_DATA = of("EntityData");
+
+            @Deprecated
+            public static final class V1 {
+
+                public static final DataQuery ENTITY_TYPE = of("EntityType");
+                public static final DataQuery ENTITY_DATA = of("EntityData");
+            }
+
+            public static final class V2 {
+
+                public static final DataQuery DATA = of("Data");
+                public static final DataQuery DATA_VERSION = of("DataVersion");
+            }
+
+            public static final class Data {
+
+                public static final int BASE_VERSION = 1;
+                public static final int DATA_VERSIONED = 2;
+                public static final int CONTENT_VERSION = Data.DATA_VERSIONED;
+            }
         }
 
         public static final class Entity {
@@ -451,12 +468,9 @@ public final class Constants {
 
     public static final class ChunkTicket {
 
-        public static final int MAX_FULL_CHUNK_TICKET_LEVEL = ChunkLevel.byStatus(FullChunkStatus.ENTITY_TICKING);
+        public static final int FULL_CHUNK_MAX_TICKET_LEVEL = ChunkLevel.byStatus(FullChunkStatus.FULL);
 
-        // Highest ticket level that will cause loading a full chunk, plus one.
-        public static final int MAX_FULL_CHUNK_DISTANCE = ChunkTicket.MAX_FULL_CHUNK_TICKET_LEVEL + 1;
-
-        public static final int INFINITE_TIMEOUT = 0;
+        public static final long INFINITE_TIMEOUT = 0;
     }
 
     public static final class Networking {
@@ -773,6 +787,19 @@ public final class Constants {
 
         public static final Set<Relative> RELATIVE_POSITION = EnumSet.of(Relative.X, Relative.Y, Relative.Z);
 
+        public static final class V2 {
+
+            public static final DataQuery DATA = of("Data");
+            public static final DataQuery DATA_VERSION = of("DataVersion");
+        }
+
+        public static final class Data {
+
+            public static final int BASE_VERSION = 1;
+            public static final int DATA_VERSIONED = 2;
+            public static final int CONTENT_VERSION = Data.DATA_VERSIONED;
+        }
+
         public static final class Ageable {
 
             public static final int ADULT = 6000;
@@ -995,6 +1022,11 @@ public final class Constants {
         public static final int STRUCTURE_PLACEMENT = 1 << 8; // 256 if set, blocks structure placement
         public static final int PHYSICS_MASK =    1 << 31; // Sponge Added mask, because vanilla doesn't support it yet
         public static final int PATHFINDING_UPDATES = 1 << 30; // Sponge Added mask, because vanilla doesn't allow bypassing notifications to ai pathfinders
+        // The bits that Sponge acts on itself, so a block change with any of them needs Sponge to skip part of it.
+        // Vanilla reads LIGHTING_UPDATES as well, as the bit that skips the shape updates of redstone wire.
+        public static final int SPONGE_ONLY = Constants.BlockChangeFlags.LIGHTING_UPDATES
+            | Constants.BlockChangeFlags.PHYSICS_MASK
+            | Constants.BlockChangeFlags.PATHFINDING_UPDATES;
         public static final int MASK = Constants.BlockChangeFlags.BLOCK_UPDATED
             | Constants.BlockChangeFlags.NOTIFY_CLIENTS
             | Constants.BlockChangeFlags.IGNORE_RENDER
@@ -1202,12 +1234,6 @@ public final class Constants {
 
     public static final class ItemStack {
 
-        public static final DataQuery COUNT = of("count");
-        public static final DataQuery TYPE = of("id");
-        public static final DataQuery COMPONENTS = of("components");
-        public static final DataQuery CUSTOM_DATA = of("minecraft:custom_data");
-        public static final DataQuery DAMAGE = of("minecraft:damage");
-
         @Deprecated
         public static final class V2 {
 
@@ -1217,13 +1243,29 @@ public final class Constants {
             public static final DataQuery TYPE = of("ItemType");
         }
 
+        @Deprecated
+        public static final class V3 {
+
+            public static final DataQuery COUNT = of("count");
+            public static final DataQuery TYPE = of("id");
+            public static final DataQuery COMPONENTS = of("components");
+            public static final DataQuery DAMAGE = of("minecraft:damage");
+        }
+
+        public static final class V4 {
+
+            public static final DataQuery DATA = of("Data");
+            public static final DataQuery DATA_VERSION = of("DataVersion");
+        }
+
         // Previously only ItemStackSnapshot
         public static final class Data {
 
             public static final int DUPLICATE_MANIPULATOR_DATA_VERSION = 1;
             public static final int REMOVED_DUPLICATE_DATA = 2;
             public static final int DATA_COMPONENTS = 3;
-            public static final int CURRENT_VERSION = Data.DATA_COMPONENTS;
+            public static final int DATA_VERSIONED = 4;
+            public static final int CURRENT_VERSION = Data.DATA_VERSIONED;
         }
     }
 

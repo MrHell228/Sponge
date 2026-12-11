@@ -1,7 +1,10 @@
 import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 import net.neoforged.moddevgradle.internal.RunGameTask
+import net.neoforged.nfrtgradle.NeoFormRuntimeTask
 import org.spongepowered.gradle.impl.AWToAT
 import org.spongepowered.gradle.impl.DigestUtil
+import org.spongepowered.gradle.impl.test.ResetWorkingDirectory
+import org.spongepowered.gradle.impl.test.TestForwarding
 
 buildscript {
     repositories {
@@ -71,7 +74,6 @@ val bootstrapNeoForge = bootstrapProject.sourceSets.named("neoforge")
 
 // SpongeCommon source sets
 val commonAccessors = commonProject.sourceSets.named("accessors")
-val commonLaunch = commonProject.sourceSets.named("launch")
 val commonAppLaunch = commonProject.sourceSets.named("applaunch")
 val commonAppLaunchConf = commonProject.sourceSets.named("applaunchConfig")
 val commonMixins = commonProject.sourceSets.named("mixins")
@@ -90,17 +92,6 @@ val appLaunch by sourceSets.register("applaunch") {
 }
 
 // Game layer
-val launch by sourceSets.register("launch") {
-    spongeImpl.addDependencyToImplementation(commonAppLaunchConf.get(), this)
-    spongeImpl.addDependencyToImplementation(commonAppLaunch.get(), this)
-    spongeImpl.addDependencyToImplementation(commonLaunch.get(), this)
-    spongeImpl.addDependencyToImplementation(commonMain.get(), this)
-    spongeImpl.addDependencyToImplementation(appLaunch, this)
-
-    configurations.named(implementationConfigurationName) {
-        extendsFrom(gameLayerConfig.get())
-    }
-}
 val accessors by sourceSets.register("accessors") {
     spongeImpl.addDependencyToImplementation(commonAccessors.get(), this)
 
@@ -111,12 +102,10 @@ val accessors by sourceSets.register("accessors") {
 val mixins by sourceSets.register("mixins") {
     spongeImpl.addDependencyToImplementation(commonAppLaunchConf.get(), this)
     spongeImpl.addDependencyToImplementation(commonAppLaunch.get(), this)
-    spongeImpl.addDependencyToImplementation(commonLaunch.get(), this)
     spongeImpl.addDependencyToImplementation(commonAccessors.get(), this)
     spongeImpl.addDependencyToImplementation(commonMixins.get(), this)
     spongeImpl.addDependencyToImplementation(commonMain.get(), this)
     spongeImpl.addDependencyToImplementation(appLaunch, this)
-    spongeImpl.addDependencyToImplementation(launch, this)
     spongeImpl.addDependencyToImplementation(accessors, this)
 
     configurations.named(implementationConfigurationName) {
@@ -126,11 +115,9 @@ val mixins by sourceSets.register("mixins") {
 val main by sourceSets.named("main") {
     spongeImpl.addDependencyToImplementation(commonAppLaunchConf.get(), this)
     spongeImpl.addDependencyToImplementation(commonAppLaunch.get(), this)
-    spongeImpl.addDependencyToImplementation(commonLaunch.get(), this)
     spongeImpl.addDependencyToImplementation(commonAccessors.get(), this)
     spongeImpl.addDependencyToImplementation(commonMain.get(), this)
     spongeImpl.addDependencyToImplementation(appLaunch, this)
-    spongeImpl.addDependencyToImplementation(launch, this)
     spongeImpl.addDependencyToImplementation(accessors, this)
 
     spongeImpl.addDependencyToImplementation(this, mixins)
@@ -147,6 +134,10 @@ val main by sourceSets.named("main") {
     spongeImpl.addDependencyToRuntimeOnly(bootstrapMain.get(), this)
     spongeImpl.addDependencyToRuntimeOnly(bootstrapNeoForge.get(), this)
 }
+// Neo-only gametests and gametest mixins; the common gametests come along through the root project's
+val gametest = spongeImpl.gameTestSourceSet()
+// The production module that IntelliJ runs the gametests from, since it leaves a module's own test output off
+val gametestLaunch = spongeImpl.gameTestLaunchSourceSet()
 val testSources = sourceSets.named("test") {
     spongeImpl.addDependencyToImplementation(commonTest.get(), this)
 
@@ -183,11 +174,32 @@ neoForge {
             programArgument("--nogui")
             mainClass = "org.spongepowered.bootstrap.neoforge.DevServer"
         }
+
+        // Minecraft gametests (common + neo); exits non-zero when a required test fails
+        create("gameTestServer") {
+            type = "gameTestServer"
+            sourceSet = gametestLaunch // the gametests, from a production module that IntelliJ can run
+            mainClass = "org.spongepowered.bootstrap.neoforge.DevGameTestServer"
+            jvmArgument("-Dsponge.gametest=true") // the gametest mixins only apply to a game test run
+            jvmArgument(spongeImpl.gameTestRootsArgument())
+            programArguments.addAll("--report", "gametest-report.xml") // relative to run/
+        }
+        // Dev client with the gametests registered, for /test runall in a world; tests keep what they build
+        create("gameTestClient") {
+            client()
+            sourceSet = gametestLaunch // the gametests, from a production module that IntelliJ can run
+            mainClass = "org.spongepowered.bootstrap.neoforge.DevClient"
+            jvmArgument("-Dsponge.gametest=true") // the gametest mixins only apply to a game test run
+            jvmArgument("-Dneoforge.enableGameTest=true") // ticks the gametests and registers /test outside the IDE
+            jvmArgument("-Dsponge.gametest.keepBlocks=true")
+            jvmArgument(spongeImpl.gameTestRootsArgument())
+        }
     }
 }
 
 bootLibrariesConfig.get().extendsFrom(configurations.getByName("modDevCompileDependencies"))
 configurations.testRuntimeOnly.get().extendsFrom(configurations.getByName("modDevRuntimeDependencies"))
+configurations.named(gametest.runtimeOnlyConfigurationName) { extendsFrom(configurations.getByName("modDevRuntimeDependencies")) }
 
 dependencies {
     val service = serviceLibrariesConfig.name
@@ -255,6 +267,15 @@ val neoManifest = java.manifest {
     System.getenv()["GIT_BRANCH"]?.apply { attributes("Git-Branch" to this) }
 }
 
+val modManifest = java.manifest {
+    attributes(
+        "Access-Widener" to "common.accesswidener",
+        "Superclass-Transformer" to "common.superclasschange,neoforge.superclasschange",
+        "MixinConfigs" to mixinConfigs.joinToString(","),
+        "LithiumOptions" to "mixin.world.tick_scheduler=false,mixin.collections.entity_filtering=false"
+    )
+}
+
 sourceSets {
     main {
         blossom.resources {
@@ -262,7 +283,6 @@ sourceSets {
             property("version", version.toString())
             property("description", description.toString())
             property("neoForgeVersion", neoForgeVersion)
-            property("mixins", mixinConfigs.joinToString(",") { "{config=\"$it\"}" })
         }
     }
 
@@ -284,6 +304,11 @@ tasks {
         standardInput = System.`in`
     }
 
+    // NFRT tasks default to a Java 21 launcher; reuse the project toolchain so no extra JDK must be installed
+    withType(NeoFormRuntimeTask::class).configureEach {
+        javaExecutable.set(project.javaToolchains.launcherFor(project.java.toolchain).map { it.executablePath.asFile.absolutePath })
+    }
+
     jar {
         manifest.from(neoManifest)
     }
@@ -302,6 +327,29 @@ tasks {
     named(appLaunch.processResourcesTaskName) {
         dependsOn(emitDependencies)
     }
+
+    named(main.processResourcesTaskName, ProcessResources::class) {
+        val manifestFile = this.destinationDir.resolve("META-INF/MANIFEST.MF")
+        doLast {
+            modManifest.writeTo(manifestFile)
+        }
+    }
+
+    // The dev manifest is how mixin configs reach Mixin on Neo, so the gametest runs get a copy that adds the Neo gametest config
+    // (sponge-gametest names its own in its manifest).
+    // FML takes the manifest of a dev mod's last folder and DevClasspath sorts them by path, so "overrides" beats "main";
+    // only the gametest classpath has it, so test and gameTest can share a build.
+    val gameTestManifest by registering {
+        val directory = project.layout.buildDirectory.dir("resources/overrides")
+        val configs = provider { (mixinConfigs + "mixins.spongeneo.gametest.json").toList() }
+        inputs.property("mixinConfigs", configs)
+        outputs.dir(directory)
+        doLast {
+            java.manifest { attributes(modManifest.attributes + ("MixinConfigs" to configs.get().joinToString(","))) }
+                .writeTo(directory.get().file("META-INF/MANIFEST.MF").asFile)
+        }
+    }
+    gametest.output.dir(mapOf("builtBy" to gameTestManifest), gameTestManifest.map { it.outputs.files.singleFile })
 
     val servicesShadowJar by register("servicesShadowJar", ShadowJar::class) {
         group = "build"
@@ -337,18 +385,13 @@ tasks {
 
         manifest {
             from(neoManifest)
-            attributes(
-                "Access-Widener" to "common.accesswidener",
-                "Superclass-Transformer" to "common.superclasschange,neoforge.superclasschange"
-            )
+            from(modManifest)
         }
 
         from(commonMain.map { it.output })
         from(commonMixins.map { it.output })
         from(commonAccessors.map { it.output })
-        from(commonLaunch.map { it.output })
 
-        from(launch.output)
         from(accessors.output)
         from(mixins.output)
     }
@@ -391,27 +434,35 @@ tasks {
         jvmArgs("-Djunit.jupiter.extensions.autodetection.enabled=true")
         workingDir = layout.buildDirectory.dir("test-run").get().asFile
 
-        doFirst {
-            // reset test directory
-            workingDir.deleteRecursively()
-            workingDir.mkdirs()
-            workingDir.resolve("eula.txt").writeText("eula=true")
-        }
+        doFirst(ResetWorkingDirectory())
 
         dependsOn(prepareServerRun)
 
         extensions.configure(JacocoTaskExtension::class) {
-            excludeClassLoaders = listOf("cpw.mods.modlauncher.TransformingClassLoader")
+            excludeClassLoaders = listOf("net.neoforged.fml.classloading.transformation.TransformingClassLoader") // the game layer, which NeoJacocoTransformer instruments
         }
 
         finalizedBy(jacocoTestReport)
     }
 
     jacocoTestReport {
-        sourceSets(commonAppLaunchConf.get(), commonAppLaunch.get(), commonLaunch.get(), commonAccessors.get(), commonMixins.get(), commonMain.get())
-        sourceSets(appLaunch, launch, accessors, mixins, main)
-        dependsOn(test)
+        // Accessors are left out: Mixin replaces their bodies, so they never carry meaningful coverage
+        sourceSets(commonAppLaunchConf.get(), commonAppLaunch.get(), commonMixins.get(), commonMain.get())
+        sourceSets(appLaunch, mixins, main)
     }
+}
+
+TestForwarding.registerForwardTask(project, tasks.test, "testNeo", commonTest.get())
+
+// The gametests through JUnit, booted like the gameTestServer run; runGameTestServer still works as before
+spongeImpl.gameTests {
+    platformName = "Neo"
+    val run = tasks.named("runGameTestServer", JavaExec::class)
+    bootArguments = provider { run.get().args!! } // an argfile, read by SpongeTestBoot
+    jvmArguments = provider { run.get().jvmArgs!! }
+    gameClassLoader = "net.neoforged.fml.classloading.transformation.TransformingClassLoader" // the game layer, which NeoJacocoTransformer instruments
+    systemProperty("sponge.test.main", "net.minecraft.gametest.Main")
+    dependsOn("prepareGameTestServerRun")
 }
 
 publishing {
@@ -427,9 +478,6 @@ publishing {
 
             artifact(tasks["accessorsJar"])
             artifact(tasks["accessorsSourcesJar"])
-
-            artifact(tasks["launchJar"])
-            artifact(tasks["launchSourcesJar"])
 
             artifact(tasks["applaunchJar"])
             artifact(tasks["applaunchSourcesJar"])

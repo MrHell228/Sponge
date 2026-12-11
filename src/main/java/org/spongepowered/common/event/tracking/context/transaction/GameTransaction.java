@@ -55,7 +55,7 @@ public abstract class GameTransaction<E extends Event & Cancellable> implements 
     protected boolean cancelled = false;
 
     // Children Definitions
-    @Nullable LinkedList<ResultingTransactionBySideEffect<?, ?, ?, ?>> sideEffects;
+    @Nullable LinkedList<ResultingTransactionBySideEffect> sideEffects;
 
     // LinkedList node definitions
     @Nullable GameTransaction<@NonNull ?> previous;
@@ -76,14 +76,14 @@ public abstract class GameTransaction<E extends Event & Cancellable> implements 
         return this.transactionType;
     }
 
-    final Deque<ResultingTransactionBySideEffect<?, ?, ?, ?>> getEffects() {
+    final Deque<ResultingTransactionBySideEffect> getEffects() {
         if (this.sideEffects == null) {
             this.sideEffects = new LinkedList<>();
         }
         return this.sideEffects;
     }
 
-    public final void addLast(final ResultingTransactionBySideEffect<?, ?, ?, ?> effect) {
+    public final void addLast(final ResultingTransactionBySideEffect effect) {
         if (this.sideEffects == null) {
             this.sideEffects = new LinkedList<>();
         }
@@ -98,16 +98,23 @@ public abstract class GameTransaction<E extends Event & Cancellable> implements 
         if (this.sideEffects == null) {
             return false;
         }
-        for (final ResultingTransactionBySideEffect<?, ?, ?, ?> sideEffect : this.sideEffects) {
+        for (final ResultingTransactionBySideEffect sideEffect : this.sideEffects) {
             @Nullable GameTransaction<@NonNull ?> transaction = sideEffect.head;
             while (transaction != null) {
-                if (transaction.transactionType.isPrimary() || transaction.hasChildTransactions()) {
+                if (transaction.transactionType.isPrimary() || transaction.childrenEndBatch()) {
                     return true;
                 }
                 transaction = transaction.next;
             }
         }
         return false;
+    }
+
+    /**
+     * Whether this transaction's children end the batch its parent is in, so they get their events before the rest of it
+     */
+    protected boolean childrenEndBatch() {
+        return this.hasChildTransactions();
     }
 
     public abstract Optional<BiConsumer<PhaseContext<@NonNull ?>, CauseStackManager.StackFrame>> getFrameMutator(
@@ -129,6 +136,10 @@ public abstract class GameTransaction<E extends Event & Cancellable> implements 
 
     public abstract void restore(PhaseContext<@NonNull ?> context, E event);
 
+    public final boolean isCancelled() {
+        return this.cancelled;
+    }
+
     public final void markCancelled() {
         this.cancelled = true;
         this.childIterator().forEachRemaining(GameTransaction::markCancelled);
@@ -139,7 +150,26 @@ public abstract class GameTransaction<E extends Event & Cancellable> implements 
 
     public abstract boolean markCancelledTransactions(E event, ImmutableList<? extends GameTransaction<E>> transactions);
 
+    /**
+     * Gets whether cancelling the event that this transaction decides undoes what the event covers.
+     *
+     * @return false if the event may be posted but cancelling it must change nothing
+     */
+    protected boolean isEventCancellable() {
+        return true;
+    }
+
     protected boolean hasUnknownChainRequiringCancellation() {
+        return false;
+    }
+
+    /**
+     * Cancels this transaction before its event is thrown if it only happened because of an earlier transaction in
+     * its chain that has since been cancelled.
+     *
+     * @return true if this transaction was cancelled
+     */
+    protected boolean cancelIfCauseCancelled() {
         return false;
     }
 
@@ -203,16 +233,16 @@ public abstract class GameTransaction<E extends Event & Cancellable> implements 
     }
 
     private static class ChildIterator implements Iterator<GameTransaction<@NonNull ?>> {
-        private final Iterator<ResultingTransactionBySideEffect<?, ?, ?, ?>> effectIterator;
+        private final Iterator<ResultingTransactionBySideEffect> effectIterator;
         private @Nullable GameTransaction<@NonNull ?> cachedNext;
         private @MonotonicNonNull GameTransaction<@NonNull ?> pointer;
         private boolean hasNoRemainingElements = false;
 
-        ChildIterator(final Iterator<ResultingTransactionBySideEffect<?, ?, ?, ?>> iterator) {
+        ChildIterator(final Iterator<ResultingTransactionBySideEffect> iterator) {
             // We're going to search the iterator's effects until we find the first at least
             this.effectIterator = iterator;
             while (this.effectIterator.hasNext()) {
-                final ResultingTransactionBySideEffect<?, ?, ?, ?> next = this.effectIterator.next();
+                final ResultingTransactionBySideEffect next = this.effectIterator.next();
                 if (next.head != null) {
                     this.cachedNext = next.head;
                     this.pointer = next.head;
@@ -239,7 +269,7 @@ public abstract class GameTransaction<E extends Event & Cancellable> implements 
             // start search for the next, sadly because effects don't make a clean chain,
             // there can be many effects with no transactions recorded
             while (this.effectIterator.hasNext()) {
-                final ResultingTransactionBySideEffect<?, ?, ?, ?> next = this.effectIterator.next();
+                final ResultingTransactionBySideEffect next = this.effectIterator.next();
                 if (next.head != null) {
                     this.cachedNext = next.head;
                     return true;
@@ -270,16 +300,16 @@ public abstract class GameTransaction<E extends Event & Cancellable> implements 
 
 
     private static class ReverseChildIterator implements Iterator<GameTransaction<@NonNull ?>> {
-        private final Iterator<ResultingTransactionBySideEffect<?, ?, ?, ?>> effectIterator;
+        private final Iterator<ResultingTransactionBySideEffect> effectIterator;
         private @Nullable GameTransaction<@NonNull ?> cachedPrevious;
         private @MonotonicNonNull GameTransaction<@NonNull ?> pointer;
         private boolean hasNoRemainingElements = false;
 
-        ReverseChildIterator(final Iterator<ResultingTransactionBySideEffect<?, ?, ?, ?>> iterator) {
+        ReverseChildIterator(final Iterator<ResultingTransactionBySideEffect> iterator) {
             // We're going to search the iterator's effects until we find the first at least
             this.effectIterator = iterator;
             while (this.effectIterator.hasNext()) {
-                final ResultingTransactionBySideEffect<?, ?, ?, ?> next = this.effectIterator.next();
+                final ResultingTransactionBySideEffect next = this.effectIterator.next();
                 if (next.tail != null) {
                     this.pointer = next.tail;
                     this.cachedPrevious = next.tail;
@@ -307,7 +337,7 @@ public abstract class GameTransaction<E extends Event & Cancellable> implements 
             // start search for the next, sadly because effects don't make a clean chain,
             // there can be many effects with no transactions recorded
             while (this.effectIterator.hasNext()) {
-                final ResultingTransactionBySideEffect<?, ?, ?, ?> next = this.effectIterator.next();
+                final ResultingTransactionBySideEffect next = this.effectIterator.next();
                 if (next.tail != null) {
                     this.cachedPrevious = next.tail;
                     return true;

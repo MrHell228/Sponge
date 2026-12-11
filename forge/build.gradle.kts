@@ -1,5 +1,9 @@
 import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
+import org.jetbrains.gradle.ext.runConfigurations
+import org.jetbrains.gradle.ext.settings
 import org.spongepowered.gradle.impl.AWToAT
+import org.spongepowered.gradle.impl.test.ResetWorkingDirectory
+import org.spongepowered.gradle.impl.test.TestForwarding
 
 buildscript {
     repositories {
@@ -87,7 +91,6 @@ val bootstrapForge = bootstrapProject.sourceSets.named("forge")
 
 // SpongeCommon source sets
 val commonAccessors = commonProject.sourceSets.named("accessors")
-val commonLaunch = commonProject.sourceSets.named("launch")
 val commonAppLaunch = commonProject.sourceSets.named("applaunch")
 val commonAppLaunchConf = commonProject.sourceSets.named("applaunchConfig")
 val commonMixins = commonProject.sourceSets.named("mixins")
@@ -113,17 +116,6 @@ val lang by sourceSets.register("lang") {
 }
 
 // Game layer
-val launch by sourceSets.register("launch") {
-    spongeImpl.addDependencyToImplementation(commonAppLaunchConf.get(), this)
-    spongeImpl.addDependencyToImplementation(commonAppLaunch.get(), this)
-    spongeImpl.addDependencyToImplementation(commonLaunch.get(), this)
-    spongeImpl.addDependencyToImplementation(commonMain.get(), this)
-    spongeImpl.addDependencyToImplementation(appLaunch, this)
-
-    configurations.named(implementationConfigurationName) {
-        extendsFrom(gameLayerConfig.get())
-    }
-}
 val accessors by sourceSets.register("accessors") {
     spongeImpl.addDependencyToImplementation(commonAccessors.get(), this)
 
@@ -134,12 +126,10 @@ val accessors by sourceSets.register("accessors") {
 val mixins by sourceSets.register("mixins") {
     spongeImpl.addDependencyToImplementation(commonAppLaunchConf.get(), this)
     spongeImpl.addDependencyToImplementation(commonAppLaunch.get(), this)
-    spongeImpl.addDependencyToImplementation(commonLaunch.get(), this)
     spongeImpl.addDependencyToImplementation(commonAccessors.get(), this)
     spongeImpl.addDependencyToImplementation(commonMixins.get(), this)
     spongeImpl.addDependencyToImplementation(commonMain.get(), this)
     spongeImpl.addDependencyToImplementation(appLaunch, this)
-    spongeImpl.addDependencyToImplementation(launch, this)
     spongeImpl.addDependencyToImplementation(accessors, this)
 
     configurations.named(implementationConfigurationName) {
@@ -149,11 +139,9 @@ val mixins by sourceSets.register("mixins") {
 val main by sourceSets.named("main") {
     spongeImpl.addDependencyToImplementation(commonAppLaunchConf.get(), this)
     spongeImpl.addDependencyToImplementation(commonAppLaunch.get(), this)
-    spongeImpl.addDependencyToImplementation(commonLaunch.get(), this)
     spongeImpl.addDependencyToImplementation(commonAccessors.get(), this)
     spongeImpl.addDependencyToImplementation(commonMain.get(), this)
     spongeImpl.addDependencyToImplementation(appLaunch, this)
-    spongeImpl.addDependencyToImplementation(launch, this)
     spongeImpl.addDependencyToImplementation(accessors, this)
 
     spongeImpl.addDependencyToImplementation(this, mixins)
@@ -171,6 +159,14 @@ val main by sourceSets.named("main") {
     spongeImpl.addDependencyToRuntimeOnly(bootstrapMain.get(), this)
     spongeImpl.addDependencyToRuntimeOnly(bootstrapForge.get(), this)
 }
+// Forge-only gametests and gametest mixins; the common gametests come along through the root project's
+val gametest = spongeImpl.gameTestSourceSet().apply {
+    // For GameTestServerBoot, the gameTestServer run's main class
+    spongeImpl.addDependencyToImplementation(bootstrapMain.get(), this)
+    spongeImpl.addDependencyToImplementation(bootstrapForge.get(), this)
+}
+// The production module that IntelliJ runs the gametests from, since it leaves a module's own test output off
+spongeImpl.gameTestLaunchSourceSet()
 val testSources = sourceSets.named("test") {
     spongeImpl.addDependencyToImplementation(commonTest.get(), this)
 
@@ -253,14 +249,19 @@ AWToAT.convert(awFiles, atFile)
 
 val mixinConfigs: MutableSet<String> = spongeImpl.mixinConfigurations
 
+// FG resolves its tools on exactly the Java version they target (SlimeLauncher: 8) unless overridden; any newer JDK runs it fine
+fgtools.configure("slimelauncher") {
+    javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+}
+
 minecraft {
     mappings("official", minecraftVersion)
     accessTransformers.from(atFile)
 
     runs {
         configureEach {
-//             jvmArgs("-Dsponge.bootstrap.debug=true") // Uncomment to debug bootstrap classpath
-            jvmArgs("-Dmixin.debug=true", "-Dmixin.debug.export=true", "-Dmixin.dumpTargetOnFailure=true")
+            // jvmArgs("-Dsponge.bootstrap.debug=true") // Uncomment to debug bootstrap classpath
+            // jvmArgs("-Dmixin.debug=true", "-Dmixin.debug.export=true", "-Dmixin.dumpTargetOnFailure=true")
             mainClass.set("org.spongepowered.bootstrap.forge.ForgeBootstrap")
 
             args(mixinConfigs.flatMap { sequenceOf("--mixin.config", it) })
@@ -271,10 +272,31 @@ minecraft {
             if (org.gradle.internal.os.OperatingSystem.current().isMacOsX()) {
                 jvmArgs("-XstartOnFirstThread")
             }
+            // This makes runGametestClient register the gametests, so /test runall works in a world. The tests keep
+            // what they build there. Forge's userdev client config already sets forge.enableGameTest.
+            this.with(gametest) {
+                jvmArgs("-Dsponge.gametest=true") // the gametest mixins only apply to a game test run
+                jvmArgs("-Dsponge.gametest.keepBlocks=true")
+                jvmArgs(spongeImpl.gameTestRootsArgument())
+                args(
+                    "--mixin.config",
+                    "mixins.sponge.gametest.json",
+                    "--mixin.config",
+                    "mixins.spongeforge.gametest.json"
+                )
+            }
         }
 
         register("server") {
             args("--nogui")
+        }
+
+        // Minecraft gametests (common + forge); exits non-zero when a required test fails
+        register("gameTestServer") {
+            jvmArgs("-Dsponge.gametest=true") // the gametest mixins only apply to a game test run
+            jvmArgs(spongeImpl.gameTestRootsArgument())
+            args("--mixin.config", "mixins.sponge.gametest.json", "--mixin.config", "mixins.spongeforge.gametest.json")
+            args("--report", "gametest-report.xml") // relative to run/
         }
     }
 }
@@ -409,9 +431,7 @@ tasks {
         from(commonMain.map { it.output })
         from(commonMixins.map { it.output })
         from(commonAccessors.map { it.output })
-        from(commonLaunch.map { it.output })
 
-        from(launch.output)
         from(accessors.output)
         from(mixins.output)
     }
@@ -456,12 +476,7 @@ tasks {
         jvmArgs("-Djunit.jupiter.extensions.autodetection.enabled=true")
         workingDir = layout.buildDirectory.dir("test-run").get().asFile
 
-        doFirst {
-            // reset test directory
-            workingDir.deleteRecursively()
-            workingDir.mkdirs()
-            workingDir.resolve("eula.txt").writeText("eula=true")
-        }
+        doFirst(ResetWorkingDirectory())
 
         extensions.configure(JacocoTaskExtension::class) {
             excludeClassLoaders = listOf("cpw.mods.modlauncher.TransformingClassLoader")
@@ -471,13 +486,39 @@ tasks {
     }
 
     jacocoTestReport {
-        sourceSets(commonAppLaunchConf.get(), commonAppLaunch.get(), commonLaunch.get(), commonAccessors.get(), commonMixins.get(), commonMain.get())
-        sourceSets(appLaunch, launch, lang, accessors, mixins, main)
-        dependsOn(test)
+        // Accessors are left out: Mixin replaces their bodies, so they never carry meaningful coverage
+        sourceSets(commonAppLaunchConf.get(), commonAppLaunch.get(), commonMixins.get(), commonMain.get())
+        sourceSets(appLaunch, lang, mixins, main)
     }
 }
 
+TestForwarding.registerForwardTask(project, tasks.test, "testForge", commonTest.get())
 
+// The gametests through JUnit, booted like the gameTestServer run; runGameTestServer still works as before
+spongeImpl.gameTests {
+    platformName = "Forge"
+    val run = minecraft.runs.getByName("gameTestServer")
+    // FG7 leaves the launch target to the userdev run config, which only the run task reads
+    bootArguments = provider { listOf("--launchTarget", "forge_userdev_server_gametest") + run.args.get() }
+    jvmArguments = provider { run.jvmArgs.get() }
+    gameClassLoader = "cpw.mods.modlauncher.TransformingClassLoader"
+}
+// FG7 makes no IntelliJ run configurations, so IntelliJ runs the gametest server and client through FG7's run tasks
+rootProject.extensions.getByType<org.gradle.plugins.ide.idea.model.IdeaModel>().project.settings.runConfigurations {
+    register("SpongeForge gameTestServer", org.jetbrains.gradle.ext.Gradle::class.java) {
+        projectPath = rootDir.absolutePath
+        taskNames = listOf(":SpongeForge:runGametestGameTestServer")
+    }
+    register("SpongeForge gameTestClient", org.jetbrains.gradle.ext.Gradle::class.java) {
+        projectPath = rootDir.absolutePath
+        taskNames = listOf(":SpongeForge:runGametestClient")
+    }
+}
+tasks.named("gameTest", Test::class) {
+    // Mockito sits on the module path, as for test
+    jvmArgs("--module-path=" + testModulesConfig.get().asPath)
+    jvmArgs("--add-modules=net.bytebuddy.agent,net.bytebuddy")
+}
 
 publishing {
     publications {
@@ -495,9 +536,6 @@ publishing {
 
             artifact(tasks["accessorsJar"])
             artifact(tasks["accessorsSourcesJar"])
-
-            artifact(tasks["launchJar"])
-            artifact(tasks["launchSourcesJar"])
 
             artifact(tasks["applaunchJar"])
             artifact(tasks["applaunchSourcesJar"])
